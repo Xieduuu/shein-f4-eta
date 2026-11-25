@@ -1,0 +1,14 @@
+# 核心数据处理与科学计算
+numpy>=1.26.0
+pandas>=2.1.0
+pyarrow>=14.0.0
+scipy>=1.11.0
+scikit-learn>=1.2.2
+
+# 梯度提升树模型（主力分布预测）
+lightgbm>=4.3.0
+catboost>=1.2.5
+# xgboost>=2.0.0
+
+# 深度学习分布网络（可选；GPU 版请按本机 CUDA 版本从 PyTorch 官网安装）
+# torch>=2.2.0

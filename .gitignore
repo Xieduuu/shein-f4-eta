@@ -1,0 +1,79 @@
+# =========================================================
+# 严禁上传任何赛题数据、中间缓存、模型权重与大文件
+# =========================================================
+
+# 官方赛题资料包（含 3.27GB 原始数据，严禁外传与提交）
+F4/F4_包裹何时到_资料包/
+
+# 仅追踪 F4/data/README.md，忽略该目录下所有数据文件
+F4/data/*
+!F4/data/README.md
+
+# 兜底屏蔽常见数据与表格文件（防误提交 CSV/Parquet）
+*.csv
+*.parquet
+*.pq
+*.feather
+*.arrow
+*.xlsx
+*.xls
+*.h5
+*.hdf5
+*.npy
+*.npz
+*.zip
+*.tar
+*.tar.gz
+*.tgz
+*.7z
+*.rar
+
+# 模型权重与训练产物
+*.pkl
+*.pickle
+*.joblib
+*.pt
+*.pth
+*.ckpt
+*.onnx
+*.lgb
+*.cbm
+*.xgb
+*.model
+*.bin
+
+# 输出目录（仅保留占位文件）
+outputs/*
+!outputs/.gitkeep
+catboost_info/
+mlruns/
+wandb/
+logs/
+*.log
+
+# Python 环境与缓存
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.Python
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.ipynb_checkpoints/
+
+# 密钥与本地环境变量
+.env
+.env.*
+
+# IDE 与操作系统杂项
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+desktop.ini
