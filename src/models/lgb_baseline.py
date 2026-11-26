@@ -328,14 +328,19 @@ def print_peak_memory() -> None:
     print(f"进程峰值驻留内存：{peak_bytes / 1024**3:.3f} GiB。")
 
 
-def run(oof_file: Path, submission_file: Path) -> None:
-    start = perf_counter()
-    params = {
+def baseline_params() -> dict:
+    """均值模型公共配置，供后续消融保持 v0.1 的训练口径。"""
+    return {
         "objective": "regression", "metric": "rmse", "learning_rate": 0.05,
         "num_leaves": 63, "min_child_samples": 200, "subsample": 0.8,
         "subsample_freq": 1, "colsample_bytree": 0.8, "num_threads": cpu_threads(),
         "force_col_wise": True, "histogram_pool_size": 256, "deterministic": True, "seed": 42,
     }
+
+
+def run(oof_file: Path, submission_file: Path) -> None:
+    start = perf_counter()
+    params = baseline_params()
     try:
         catboost_version = version("catboost")
     except PackageNotFoundError:
