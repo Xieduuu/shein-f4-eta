@@ -126,7 +126,23 @@ def early_stopping(patience: int, first_round: int):
 
 
 def fit_predictions(train_x, train_y, calib_x, calib_y, signed, val_x,
-                    calib_elapsed, val_elapsed, fold):
+                    calib_elapsed, val_elapsed, fold, importance=None):
+    def predict_val(model):
+        if not isinstance(val_x, Path):
+            return predict_raw(model, val_x, val_elapsed)
+        # 验证矩阵不参与训练，按批加载可降低训练时的常驻内存。
+        result = np.empty(len(val_elapsed), dtype=np.float32)
+        offset = 0
+        with pq.ParquetFile(val_x) as disk:
+            for batch in disk.iter_batches(batch_size=131072, use_threads=False):
+                end = offset + batch.num_rows
+                result[offset:end] = predict_raw(
+                    model, pa.Table.from_batches([batch]), val_elapsed[offset:end],
+                )
+                offset = end
+        assert offset == len(result)
+        return result
+
     signed_x = calib_x.filter(pa.array(signed))
     common = baseline_params()
     train_data = lgb.Dataset(train_x, label=train_y, categorical_feature=list(CAT_FEATURES),
@@ -139,7 +155,7 @@ def fit_predictions(train_x, train_y, calib_x, calib_y, signed, val_x,
                       callbacks=[lgb.early_stopping(STOPPING_ROUNDS, first_metric_only=True),
                                  lgb.log_evaluation(100)])
     mean_calib = predict_raw(model, calib_x, calib_elapsed).astype(np.float32)
-    mean_val = predict_raw(model, val_x, val_elapsed).astype(np.float32)
+    mean_val = predict_val(model).astype(np.float32, copy=False)
     print(f"均值模型最佳轮数 {model.best_iteration}，耗时 {perf_counter() - start:.1f} 秒。", flush=True)
     del model, train_data, validation
     gc.collect()
@@ -151,7 +167,7 @@ def fit_predictions(train_x, train_y, calib_x, calib_y, signed, val_x,
                              feature_name=train_x.column_names, params=params)
     validation = train_data.create_valid(signed_x, label=calib_y)
     calib_matrix = np.empty((len(calib_x), len(QUANTILES)), dtype=np.float32)
-    val_matrix = np.empty((len(val_x), len(QUANTILES)), dtype=np.float32)
+    val_matrix = np.empty((len(val_elapsed), len(QUANTILES)), dtype=np.float32)
     for index, q in enumerate(QUANTILES):
         start = perf_counter()
         print(f"Fold {fold.number} 训练 {Q_COLUMNS[index]}（alpha={q:.2f}）", flush=True)
@@ -162,9 +178,11 @@ def fit_predictions(train_x, train_y, calib_x, calib_y, signed, val_x,
                        lgb.log_evaluation(100)],
         )
         calib_matrix[:, index] = predict_raw(model, calib_x, calib_elapsed)
-        val_matrix[:, index] = predict_raw(model, val_x, val_elapsed)
+        val_matrix[:, index] = predict_val(model)
         print(f"{Q_COLUMNS[index]} 最佳轮数 {model.best_iteration}，"
               f"耗时 {perf_counter() - start:.1f} 秒。", flush=True)
+        if importance is not None and q in (.50, .97):
+            importance(model, fold, Q_COLUMNS[index])
         del model
         gc.collect()
 
@@ -174,7 +192,8 @@ def fit_predictions(train_x, train_y, calib_x, calib_y, signed, val_x,
     return mean_calib, mean_val, calib_matrix, val_matrix
 
 
-def make_caches(dataset: ds.Dataset, fold: RollingFold):
+def make_caches(dataset: ds.Dataset, fold: RollingFold, feature_builder=None, importance=None,
+                val_scratch: Path | None = None):
     train, calib, val, val_window, censored, observed = read_fold(dataset, fold)
     dictionaries = fit_categories(train)
     train_x, train_elapsed = build_features(train, dictionaries)
@@ -191,16 +210,29 @@ def make_caches(dataset: ds.Dataset, fold: RollingFold):
     print(f"\nFold {fold.number} train {len(train):,}，已签收 calib {len(calib) - censored.sum():,}，"
           f"完整 calib {len(calib):,}，val {len(val):,}。", flush=True)
     print_table(CENSOR_HEADERS, censor_rows(carriers, censored, observed, imputed))
+    if feature_builder is not None:
+        dynamic = feature_builder(dataset, fold, train, calib, val, train_y)
+        train_x, calib_x, val_x = (
+            pa.Table.from_arrays([*base.columns, *extra.columns],
+                                 names=[*base.column_names, *extra.column_names])
+            for base, extra in zip((train_x, calib_x, val_x), dynamic)
+        )
+        del dynamic
+        assert train_x.column_names == calib_x.column_names == val_x.column_names
+        print(f"Fold {fold.number} 模型输入共 {train_x.num_columns} 列。", flush=True)
     del train, train_elapsed, carriers, dictionaries
     # 留下缓存所需标识，避免在训练期间保留原始字符串特征。
     calib_ids = calib.select(["pkg_no", CARRIER, "pay_time"])
     val_ids = val.select(["pkg_no", CARRIER])
     del calib, val
+    if val_scratch is not None:
+        pq.write_table(val_x, val_scratch, compression="zstd", row_group_size=131072)
+        val_x = val_scratch
     signed = ~censored
     calib_y = (observed[signed] - calib_elapsed[signed]).astype(np.float32)
     gc.collect()
     mean_calib, mean_val, qs_calib, qs_val = fit_predictions(
-        train_x, train_y, calib_x, calib_y, signed, val_x, calib_elapsed, val_elapsed, fold,
+        train_x, train_y, calib_x, calib_y, signed, val_x, calib_elapsed, val_elapsed, fold, importance,
     )
     del train_x, train_y, calib_x, calib_y, val_x
     # 外层验证真值只在模型训练和所有预测生成后读取，用于最终评分。
@@ -222,11 +254,12 @@ def make_caches(dataset: ds.Dataset, fold: RollingFold):
     return calib_cache, val_cache
 
 
-def run(calib_path: Path, val_path: Path):
+def run(calib_path: Path, val_path: Path, feature_builder=None, importance=None,
+        val_scratch: Path | None = None):
     started = perf_counter()
     dataset = ds.dataset(TRAIN_PARQUET, format="parquet")
     folds = get_rolling_folds()
-    calib, val = make_caches(dataset, folds[0])
+    calib, val = make_caches(dataset, folds[0], feature_builder, importance, val_scratch)
     with pq.ParquetWriter(calib_path, calib.schema, compression="zstd") as cw, \
          pq.ParquetWriter(val_path, val.schema, compression="zstd") as vw:
         cw.write_table(calib)
@@ -234,7 +267,7 @@ def run(calib_path: Path, val_path: Path):
         del calib, val
         gc.collect()
         for fold in folds[1:]:
-            calib, val = make_caches(dataset, fold)
+            calib, val = make_caches(dataset, fold, feature_builder, importance, val_scratch)
             cw.write_table(calib)
             vw.write_table(val)
             del calib, val

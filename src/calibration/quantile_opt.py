@@ -166,10 +166,10 @@ def conditional_cdf(prices: np.ndarray, knots: np.ndarray) -> np.ndarray:
 
 
 class OfferGrid:
-    def __init__(self, q: np.ndarray, floor: np.ndarray, minimum: float):
+    def __init__(self, q: np.ndarray, floor: np.ndarray, minimum: float, grid_size: int = GRID_SIZE):
         low = quantile_at(q, floor, minimum)
         high = np.maximum(q[:, -1], q[:, -2] + 48.0)
-        fractions = np.linspace(0, 1, GRID_SIZE, dtype=np.float32)
+        fractions = np.linspace(0, 1, grid_size, dtype=np.float32)
         self.prices = low[:, None] + (high - low)[:, None] * fractions[None, :]
         self.prices[:, -1] = high
         self.miss = np.empty_like(self.prices)
