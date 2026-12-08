@@ -35,6 +35,8 @@ CAT_FEATURES = (
     "combine_flag", "combine_type", "start_airport_cd", "end_airport_cd",
     "mode_category", "business_tp", "operation_type", "route_cat", "sale_area",
 )
+V06_CAT_FEATURES = ("issue_weekday_6h", "carrier_weekend_cutoff")
+PTI_GROUP = ("stk_cate_tp_nm", CARRIER, "shpp_chnl")
 SOURCE = ("pay_time", "issue_time", "pkg_goods_cnt", "weight", "send_country_nm", *CAT_FEATURES)
 ROUTES = (
     ("channel_state", ("shpp_chnl", "shpp_prvn_nm")),
@@ -64,7 +66,7 @@ class BlockTreeImports(MetaPathFinder):
     def find_spec(self, fullname, path=None, target=None):
         if fullname.split(".")[0] in BLOCKED:
             self.attempted.add(fullname)
-            raise ModuleNotFoundError(f"冒烟测试已阻断 {fullname}", name=fullname)
+            raise ModuleNotFoundError(f"NN 训练已阻断 {fullname}", name=fullname)
 
     def __init__(self):
         self.attempted = set()
@@ -147,9 +149,7 @@ def route_codes(tables, fields):
     return keys
 
 
-def route_statistics(keys, y):
-    levels = np.array([.50, .90, .97])
-    parent = np.quantile(y, levels).astype(np.float32)
+def grouped_quantiles(keys, y, levels):
     order = np.lexsort((y, keys))
     unique, first, n = np.unique(keys[order], return_index=True, return_counts=True)
     ordered = y[order]
@@ -157,6 +157,13 @@ def route_statistics(keys, y):
     lo, hi = np.floor(rank).astype(np.int64), np.ceil(rank).astype(np.int64)
     left, right = ordered[first[:, None] + lo], ordered[first[:, None] + hi]
     stat = left + (right - left) * (rank - lo)
+    return unique, n, stat
+
+
+def route_statistics(keys, y):
+    levels = np.array([.50, .90, .97])
+    parent = np.quantile(y, levels).astype(np.float32)
+    unique, n, stat = grouped_quantiles(keys, y, levels)
     smooth = (n[:, None] * stat + 30 * parent) / (n[:, None] + 30)
     return unique, np.vstack([smooth, parent]).astype(np.float32)
 
@@ -167,18 +174,20 @@ def route_lookup(keys, groups, stats):
     return stats[idx]
 
 
-def build_route_only_features(tables, remaining, smoke):
-    # 等价内联 dynamic_features 的路线子集，该模块顶层会导入 LightGBM。
-    pay = numpy_column(tables[0], "pay_time").astype("datetime64[D]")
+def payment_day_blocks(train, smoke):
+    pay = numpy_column(train, "pay_time").astype("datetime64[D]")
     days = np.unique(pay)
     if smoke and len(days) < 5:
         # 真实数据的前 8000 行只覆盖一天，仍用五个互斥块测试折外统计。
-        blocks = np.repeat(np.arange(5), [len(b) for b in np.array_split(pay, 5)])
         print(f"冒烟路线 OOF：{len(days)} 个支付日，按原始行序分五块。")
-    else:
-        if len(days) < 5:
-            raise ValueError("路线 OOF 需要至少五个训练支付日")
-        blocks = np.searchsorted([b[-1] for b in np.array_split(days, 5)], pay)
+        return np.repeat(np.arange(5), [len(b) for b in np.array_split(pay, 5)])
+    if len(days) < 5:
+        raise ValueError("路线 OOF 需要至少五个训练支付日")
+    return np.searchsorted([b[-1] for b in np.array_split(days, 5)], pay)
+
+
+def build_route_only_features(tables, remaining, blocks):
+    # 等价内联 dynamic_features 的路线子集，该模块顶层会导入 LightGBM。
     columns = ({}, {}, {})
     for route, fields in ROUTES:
         train_key, calib_key, val_key = route_codes(tables, fields)
@@ -194,6 +203,53 @@ def build_route_only_features(tables, remaining, smoke):
                 output[f"route_{route}_{suffix}"] = np.ascontiguousarray(array[:, i])
             output[f"route_{route}_spread"] = array[:, 2] - array[:, 0]
     return tuple(pa.table(result) for result in columns)
+
+
+def build_pti_features(tables, elapsed, blocks):
+    group_keys = route_codes(tables, PTI_GROUP)
+    carrier_keys = route_codes(tables, (CARRIER,))
+    levels = np.array([.50, .90])
+
+    def fit_history(history):
+        y = elapsed[0][history]
+        group_ids, _, group_stats = grouped_quantiles(group_keys[0][history], y, levels)
+        carrier_ids, _, carrier_stats = grouped_quantiles(carrier_keys[0][history], y, levels)
+        return (group_ids, np.vstack([group_stats, [np.nan, np.nan]])), (
+            carrier_ids, np.vstack([carrier_stats, np.quantile(y, levels)]))
+
+    def lookup(group, carrier, group_history, carrier_history):
+        stats = route_lookup(group, *group_history)
+        missing = np.isnan(stats[:, 0])
+        stats[missing] = route_lookup(carrier[missing], *carrier_history)
+        return stats.astype(np.float32, copy=False)
+
+    train_stats = np.empty((len(tables[0]), len(levels)), dtype=np.float32)
+    for block in range(5):
+        hold = blocks == block
+        train_stats[hold] = lookup(group_keys[0][hold], carrier_keys[0][hold], *fit_history(~hold))
+    full_history = fit_history(slice(None))
+    stats = (train_stats, *(lookup(group_keys[i], carrier_keys[i], *full_history) for i in (1, 2)))
+    return tuple({
+        "pti_minus_p90": pti - p90,
+        "pti_diff": pti - median,
+        "pti_ratio": pti / np.maximum(median, np.float32(.5)),
+    } for pti, (median, p90) in zip(elapsed, (values.T for values in stats)))
+
+
+def add_v06_categories(table, base):
+    weekday, hour = (numpy_column(base, name) for name in ("issue_dayofweek", "issue_hour"))
+    weekday_6h = pc.binary_join_element_wise(
+        pc.cast(pa.array(weekday), pa.string()), pc.cast(pa.array(hour // 6), pa.string()), "_")
+    # 与探针一致，星期一至周四一档，周五 18:00 起进入截单后档。
+    cutoff = np.select(
+        [weekday <= 3, (weekday == 4) & (hour < 18), weekday == 5, weekday == 6],
+        ["Mon-Thu", "Fri before 18:00", "Sat", "Sun"], default="Fri since 18:00",
+    )
+    carrier_cutoff = pc.binary_join_element_wise(
+        pc.fill_null(pc.cast(table[CARRIER], pa.string()), "<missing>"),
+        pa.array(cutoff), " | ")
+    return table.append_column("issue_weekday_6h", weekday_6h).append_column(
+        "carrier_weekend_cutoff", carrier_cutoff)
 
 
 def tail_median(history, elapsed):
@@ -258,15 +314,14 @@ class NumericScale:
         return missing
 
 
-def prepare_features(tables, bases, routes, device):
+def prepare_features(tables, bases, routes, cat_features, device):
     sizes, dictionaries = [], {}
-    for name in CAT_FEATURES:
+    for name in cat_features:
         counts = pc.value_counts(tables[0][name])
         vocab = pc.filter(counts.field("values"), pc.greater_equal(counts.field("counts"), 5))
         dictionaries[name] = pc.drop_null(vocab)
         sizes.append(len(dictionaries[name]) + 1)
     names = [*bases[0].column_names, *routes[0].column_names]
-    assert len(names) == 27 and len(sizes) == 14
     scales = {name: NumericScale.fit(numpy_column(base, name))
               for base in (bases[0], routes[0]) for name in base.column_names}
     mask_columns = {name: len(names) + i for i, name in
@@ -285,13 +340,14 @@ def prepare_features(tables, bases, routes, device):
                 numbers[:, mask_columns[name]] = missing
         assert np.isfinite(numbers).all()
         result.append(tuple(torch.from_numpy(x).to(device) for x in (categories, numbers)))
-    print(f"输入 41 列，14 类别 / 27 数值，{len(mask_columns)} 列缺失掩码。signed_log1p："
+    print(f"输入 {len(sizes) + len(names)} 列，{len(sizes)} 类别 / {len(names)} 数值，"
+          f"{len(mask_columns)} 列缺失掩码。signed_log1p："
           f"{', '.join(name for name, scale in scales.items() if scale.log)}")
-    return result, sizes
+    return result, sizes, len(names)
 
 
 class PeriodicEncoding(nn.Module):
-    def __init__(self, features=27, frequency_count=8):
+    def __init__(self, features, frequency_count=8):
         super().__init__()
         self.frequency = nn.Parameter(torch.randn(features, frequency_count) * .1)
         # 每个数值列独立做 16 → 8 线性投影。
@@ -326,15 +382,17 @@ class ResidualBlock(nn.Module):
 
 
 class QuantileNetwork(nn.Module):
-    def __init__(self, sizes, mask_count, dropout=.15, emb_dropout=.10):
+    def __init__(self, sizes, numeric_count, mask_count, dropout=.15, emb_dropout=.10):
         super().__init__()
         width = 256
         dimensions = [min(32, max(4, round(1.6 * size ** .56))) for size in sizes]
         # 0 是所有低频、缺失和未知类别共用的可学习向量。
         self.embeddings = nn.ModuleList(nn.Embedding(size, dim) for size, dim in zip(sizes, dimensions))
         self.cat_dropout = nn.Dropout(emb_dropout)
-        self.periodic = PeriodicEncoding()
-        self.project = nn.Sequential(nn.Linear(sum(dimensions) + 27 * (8 + 1) + mask_count, width),
+        self.numeric_count = numeric_count
+        self.periodic = PeriodicEncoding(numeric_count)
+        numeric_width = numeric_count * (self.periodic.frequency.shape[1] + 1) + mask_count
+        self.project = nn.Sequential(nn.Linear(sum(dimensions) + numeric_width, width),
                                      nn.LayerNorm(width), nn.SiLU())
         self.cross = nn.ModuleList(CrossLayer(width, 64) for _ in range(2))
         self.resnet = nn.Sequential(*(ResidualBlock(width, dropout) for _ in range(3)))
@@ -344,8 +402,8 @@ class QuantileNetwork(nn.Module):
 
     def forward(self, cats, numbers):
         embeddings = torch.cat([emb(cats[:, i]) for i, emb in enumerate(self.embeddings)], dim=1)
-        x = self.project(torch.cat((self.cat_dropout(embeddings), self.periodic(numbers[:, :27]),
-                                    numbers), dim=1))
+        periodic = self.periodic(numbers[:, :self.numeric_count])
+        x = self.project(torch.cat((self.cat_dropout(embeddings), periodic, numbers), dim=1))
         crossed = x
         for layer in self.cross:
             crossed = layer(x, crossed)
@@ -353,13 +411,14 @@ class QuantileNetwork(nn.Module):
         increments = F.softplus(self.head(self.merge(torch.cat((crossed, self.resnet(x)), dim=1))).float())
         return torch.cat((increments[:, :1] + 1., increments[:, 1:] + 1e-4), dim=1).cumsum(dim=1)
 
-    def pinball(self, prediction, truth):
+    def pinball(self, prediction, truth, weights=None):
         err = truth[:, None] - prediction
-        return torch.maximum(self.levels * err, (self.levels - 1) * err).mean()
+        loss = torch.maximum(self.levels * err, (self.levels - 1) * err)
+        return (loss if weights is None else loss * weights).mean()
 
 
 @torch.no_grad()
-def infer(model, features, batch_size, device, indices=None, labels=None):
+def infer(model, features, batch_size, device, indices=None, labels=None, weights=None):
     model.eval()
     count = len(features[0]) if indices is None else len(indices)
     prediction = torch.empty((count, len(QUANTILES)), dtype=torch.float32) if labels is None else None
@@ -372,13 +431,14 @@ def infer(model, features, batch_size, device, indices=None, labels=None):
         if labels is None:
             prediction[start:stop] = result.cpu()
         else:
-            loss += model.pinball(result, labels[start:stop]) * (stop - start)
+            loss += model.pinball(result, labels[start:stop], weights) * (stop - start)
     return prediction.numpy() if labels is None else (loss / count).item()
 
 
-def train_seed(data, labels, signed, sizes, seed, device, args, smoke):
+def train_seed(data, labels, signed, sizes, numeric_count, seed, device, args, smoke):
     torch.manual_seed(seed)
-    model = QuantileNetwork(sizes, data[0][1].shape[1] - 27, args.dropout, args.emb_dropout).to(device)
+    mask_count = data[0][1].shape[1] - numeric_count
+    model = QuantileNetwork(sizes, numeric_count, mask_count, args.dropout, args.emb_dropout).to(device)
     # 时效标签以小时为单位。用训练分位数的一半初始化偏置，缩短从 1 小时起步的冷启动。
     train_levels = np.quantile(labels[0], QUANTILES) * .5
     gaps = np.maximum(np.diff(train_levels, prepend=1.), .05)
@@ -390,6 +450,7 @@ def train_seed(data, labels, signed, sizes, seed, device, args, smoke):
     parameters = list(model.parameters())
     optimizer = torch.optim.AdamW(parameters, lr=args.lr, weight_decay=args.weight_decay)
     train_y, calib_y = (torch.from_numpy(y).to(device) for y in labels)
+    weights = torch.tensor(args.loss_weights, dtype=torch.float32, device=device)
     signed_ids = torch.from_numpy(np.flatnonzero(signed)).to(device)
     batches = (len(train_y) + args.batch_size - 1) // args.batch_size
     total_steps = args.epochs * batches
@@ -416,7 +477,7 @@ def train_seed(data, labels, signed, sizes, seed, device, args, smoke):
             optimizer.zero_grad(set_to_none=True)
             with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
                 pred = model(*(x[index] for x in data[0]))
-            loss = model.pinball(pred, train_y[index])
+            loss = model.pinball(pred, train_y[index], weights)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(parameters, 2.)
             optimizer.step()
@@ -427,7 +488,7 @@ def train_seed(data, labels, signed, sizes, seed, device, args, smoke):
             if not epoch_end and (not args.eval_every_steps or step % args.eval_every_steps):
                 continue
             train_loss = (epoch_loss / min(batch * args.batch_size, len(train_y))).item()
-            calib_loss = infer(ema, data[1], args.batch_size, device, signed_ids, calib_y)
+            calib_loss = infer(ema, data[1], args.batch_size, device, signed_ids, calib_y, weights)
             if not np.isfinite([train_loss, calib_loss]).all():
                 raise ValueError(f"Seed {seed} epoch {epoch} step {step} 发现非有限 loss")
             if epoch_end:
@@ -511,22 +572,33 @@ def fit_fold(dataset, fold, device, args, reference, smoke):
     elapsed_at_split = (fold.split_time - numpy_column(calib, "pay_time")) / ONE_HOUR
     imputed = impute_censored(train, calib, censored, observed, elapsed_at_split)
     assert all(np.isfinite(x).all() for x in (train_y, signed_y, elapsed_at_split, imputed))
-    routes = build_route_only_features(tables, train_y, smoke)
-    features, vocab_sizes = prepare_features(tables, bases, routes, device)
-    del tables, train, bases, routes
+    blocks = payment_day_blocks(train, smoke)
+    routes = build_route_only_features(tables, train_y, blocks)
+    cat_features = CAT_FEATURES
+    if args.feature_set == "v06":
+        pti = build_pti_features(tables, elapsed, blocks)
+        routes = tuple(pa.table({**dict(zip(route.column_names, route.columns)), **extra})
+                       for route, extra in zip(routes, pti))
+        tables = tuple(add_v06_categories(table, base) for table, base in zip(tables, bases))
+        cat_features += V06_CAT_FEATURES
+        del pti
+    features, vocab_sizes, numeric_count = prepare_features(tables, bases, routes, cat_features, device)
+    del tables, train, bases, routes, blocks
     calib = calib.select(["pkg_no", CARRIER, "pay_time"])
     val = val.select(["pkg_no", CARRIER])
     # 逐种子加总，避免同时保存全部种子的推理缓存。
     totals = tuple(np.zeros((len(table), len(Q_COLUMNS)), dtype=np.float64) for table in (calib, val))
     for seed in args.seeds:
         labels = (train_y, signed_y)
-        predictions, stopped = train_seed(features, labels, ~censored, vocab_sizes, seed, device, args, smoke)
+        predictions, stopped = train_seed(
+            features, labels, ~censored, vocab_sizes, numeric_count, seed, device, args, smoke)
         if smoke and fold.number == 1 and args.eval_every_steps and not stopped:
             # 冻结 EMA，确保冒烟实际执行一次连续两次持平后的步级早停。
             plateau = argparse.Namespace(**vars(args))
             plateau.ema_decay, plateau.eval_every_steps = 1., 1
             print("  步级早停自检（冻结 EMA，检查持平时是否触发）")
-            _, stopped = train_seed(features, labels, ~censored, vocab_sizes, seed, device, plateau, False)
+            _, stopped = train_seed(
+                features, labels, ~censored, vocab_sizes, numeric_count, seed, device, plateau, False)
             assert stopped, "步级早停自检未触发"
         for total, prediction in zip(totals, predictions):
             total += prediction
@@ -561,6 +633,7 @@ def train_and_cache(args, scratch, destination, smoke=False):
           f"dropout {args.dropout:g}，emb-dropout {args.emb_dropout:g}，ema-decay {args.ema_decay:g}，"
           f"warmup-steps {args.warmup_steps}，eval-every-steps {args.eval_every_steps}，patience {args.patience}")
     print(f"pred_mean 来源：{reference}")
+    print(f"loss_weights（均值归一化）={args.loss_weights}")
     c_tmp, v_tmp = (cache_path(args.output_prefix, part, scratch) for part in SCHEMAS)
     rows = dict.fromkeys(SCHEMAS, 0)
     with pq.ParquetWriter(c_tmp, SCHEMAS["calib"], compression="zstd") as cw, \
@@ -796,15 +869,33 @@ class Tee:
         self.report.flush()
 
 
+def parse_loss_weights(value):
+    message = "--loss-weights 须为 8 个逗号分隔的有限正数"
+    try:
+        weights = tuple(float(item) for item in value.split(","))
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(message) from exc
+    if len(weights) != len(QUANTILES) or not all(np.isfinite(w) and w > 0 for w in weights):
+        raise argparse.ArgumentTypeError(message)
+    # 先按最大值缩放，避免计算均值时溢出。
+    maximum = max(weights)
+    scaled = tuple(w / maximum for w in weights)
+    mean = sum(scaled) / len(scaled)
+    return tuple(w / mean for w in scaled)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--stage", choices=("train", "eval", "smoke"), required=True)
+    parser.add_argument("--feature-set", choices=("v04", "v06"), default="v04")
     parser.add_argument("--device", help="例如 cpu、cuda 或 cuda:0，默认自动选择")
     parser.add_argument("--seeds", default="42,2026")
     parser.add_argument("--epochs", type=int, default=30)
     parser.add_argument("--patience", type=int, default=6)
     parser.add_argument("--batch-size", type=int, default=4096)
     parser.add_argument("--lr", type=float, default=2e-3)
+    parser.add_argument("--loss-weights", type=parse_loss_weights, default="1,1,1,1,1,1,1,1",
+                        help="按 q15 到 q99 顺序提供 8 个逗号分隔的有限正数")
     parser.add_argument("--output-prefix", default=DEFAULT_NN_PREFIX, help="训练缓存前缀")
     parser.add_argument("--eval-prefix", default=DEFAULT_NN_PREFIX, help="验收读取的 NN 缓存前缀")
     parser.add_argument("--summary-name", help="outputs 下的 .txt 报告文件名")
@@ -858,26 +949,29 @@ def main():
 
 
 def run_stage(args):
-    if args.stage == "smoke":
+    if args.stage == "eval":
+        evaluate(args.eval_prefix)
+        return
+    smoke = args.stage == "smoke"
+    if smoke:
         args.device, args.seeds, args.epochs, args.patience = "cpu", (42,), 2, 2
         args.batch_size = min(args.batch_size, 512)
         torch.set_num_threads(min(4, torch.get_num_threads()))
-        guard = BlockTreeImports()
-        assert not BLOCKED.intersection(sys.modules)
-        sys.meta_path.insert(0, guard)
-        try:
+    guard = BlockTreeImports()
+    assert not BLOCKED.intersection(sys.modules)
+    sys.meta_path.insert(0, guard)
+    try:
+        if smoke:
             with TemporaryDirectory(prefix="f4-v05-smoke-") as tmp:
                 train_and_cache(args, Path(tmp), None, smoke=True)
-            assert not guard.attempted and not BLOCKED.intersection(sys.modules), guard.attempted
-            print("已阻断 lightgbm、catboost、numba，三者均无导入请求且未加载。")
-        finally:
-            sys.meta_path.remove(guard)
-    elif args.stage == "train":
-        OOF_DIR.mkdir(parents=True, exist_ok=True)
-        with TemporaryDirectory(dir=OOF_DIR, prefix=".nn-v05-") as tmp:
-            train_and_cache(args, Path(tmp), OOF_DIR)
-    else:
-        evaluate(args.eval_prefix)
+        else:
+            OOF_DIR.mkdir(parents=True, exist_ok=True)
+            with TemporaryDirectory(dir=OOF_DIR, prefix=".nn-v05-") as tmp:
+                train_and_cache(args, Path(tmp), OOF_DIR)
+        assert not guard.attempted and not BLOCKED.intersection(sys.modules), guard.attempted
+        print("已阻断 lightgbm、catboost、numba，三者均无导入请求且未加载。")
+    finally:
+        sys.meta_path.remove(guard)
 
 
 if __name__ == "__main__":
