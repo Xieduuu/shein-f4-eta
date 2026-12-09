@@ -174,6 +174,18 @@ def route_lookup(keys, groups, stats):
     return stats[idx]
 
 
+def time_decay_weights(train, half_life):
+    if half_life == 0:
+        return None
+    pay_time = numpy_column(train, "pay_time")
+    if np.isnat(pay_time).any():
+        raise ValueError("Training pay_time contains missing timestamps")
+    age_days = (pay_time.max() - pay_time) / np.timedelta64(24, "h")
+    with np.errstate(over="ignore", under="ignore"):
+        weights = np.exp2(-age_days / half_life)
+    return (weights / weights.mean()).astype(np.float32)
+
+
 def payment_day_blocks(train, smoke):
     pay = numpy_column(train, "pay_time").astype("datetime64[D]")
     days = np.unique(pay)
@@ -411,10 +423,14 @@ class QuantileNetwork(nn.Module):
         increments = F.softplus(self.head(self.merge(torch.cat((crossed, self.resnet(x)), dim=1))).float())
         return torch.cat((increments[:, :1] + 1., increments[:, 1:] + 1e-4), dim=1).cumsum(dim=1)
 
-    def pinball(self, prediction, truth, weights=None):
+    def pinball(self, prediction, truth, weights=None, sample_weights=None):
         err = truth[:, None] - prediction
         loss = torch.maximum(self.levels * err, (self.levels - 1) * err)
-        return (loss if weights is None else loss * weights).mean()
+        if weights is not None:
+            loss = loss * weights
+        if sample_weights is not None:
+            loss = loss * sample_weights[:, None]
+        return loss.mean()
 
 
 @torch.no_grad()
@@ -435,7 +451,8 @@ def infer(model, features, batch_size, device, indices=None, labels=None, weight
     return prediction.numpy() if labels is None else (loss / count).item()
 
 
-def train_seed(data, labels, signed, sizes, numeric_count, seed, device, args, smoke):
+def train_seed(data, labels, signed, sizes, numeric_count, seed, device, args, smoke,
+               sample_weights=None):
     torch.manual_seed(seed)
     mask_count = data[0][1].shape[1] - numeric_count
     model = QuantileNetwork(sizes, numeric_count, mask_count, args.dropout, args.emb_dropout).to(device)
@@ -477,7 +494,8 @@ def train_seed(data, labels, signed, sizes, numeric_count, seed, device, args, s
             optimizer.zero_grad(set_to_none=True)
             with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
                 pred = model(*(x[index] for x in data[0]))
-            loss = model.pinball(pred, train_y[index], weights)
+            batch_weights = None if sample_weights is None else sample_weights[index]
+            loss = model.pinball(pred, train_y[index], weights, batch_weights)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(parameters, 2.)
             optimizer.step()
@@ -565,6 +583,14 @@ def fit_fold(dataset, fold, device, args, reference, smoke):
     tables = (train, calib, val)
     print(f"\nFold {fold.number} train {len(train):,} / calib {len(calib):,} "
           f"（已签收 {(~censored).sum():,}）/ val {len(val):,}")
+    half_life = args.time_decay_half_life
+    sample_weights = time_decay_weights(train, half_life)
+    stats = [1.0, 1.0, 1.0]
+    if sample_weights is not None:
+        stats = [float(sample_weights.min()), float(np.median(sample_weights)),
+                 float(sample_weights.max())]
+        sample_weights = torch.from_numpy(sample_weights).to(device)
+    print(f"time_decay_half_life={half_life:g} days, sample_weights [min, median, max]={stats}")
     bases, elapsed = zip(*(base_features(table) for table in tables))
     assert all(np.isfinite(x).all() for x in elapsed)
     train_y = (numpy_column(train, TARGET) - elapsed[0]).astype(np.float32)
@@ -591,14 +617,16 @@ def fit_fold(dataset, fold, device, args, reference, smoke):
     for seed in args.seeds:
         labels = (train_y, signed_y)
         predictions, stopped = train_seed(
-            features, labels, ~censored, vocab_sizes, numeric_count, seed, device, args, smoke)
+            features, labels, ~censored, vocab_sizes, numeric_count, seed, device, args, smoke,
+            sample_weights=sample_weights)
         if smoke and fold.number == 1 and args.eval_every_steps and not stopped:
             # 冻结 EMA，确保冒烟实际执行一次连续两次持平后的步级早停。
             plateau = argparse.Namespace(**vars(args))
             plateau.ema_decay, plateau.eval_every_steps = 1., 1
             print("  步级早停自检（冻结 EMA，检查持平时是否触发）")
             _, stopped = train_seed(
-                features, labels, ~censored, vocab_sizes, numeric_count, seed, device, plateau, False)
+                features, labels, ~censored, vocab_sizes, numeric_count, seed, device, plateau, False,
+                sample_weights=sample_weights)
             assert stopped, "步级早停自检未触发"
         for total, prediction in zip(totals, predictions):
             total += prediction
@@ -896,6 +924,8 @@ def main():
     parser.add_argument("--lr", type=float, default=2e-3)
     parser.add_argument("--loss-weights", type=parse_loss_weights, default="1,1,1,1,1,1,1,1",
                         help="按 q15 到 q99 顺序提供 8 个逗号分隔的有限正数")
+    parser.add_argument("--time-decay-half-life", type=float, default=0.0,
+                        help="Training sample weight half-life in days (0 disables decay)")
     parser.add_argument("--output-prefix", default=DEFAULT_NN_PREFIX, help="训练缓存前缀")
     parser.add_argument("--eval-prefix", default=DEFAULT_NN_PREFIX, help="验收读取的 NN 缓存前缀")
     parser.add_argument("--summary-name", help="outputs 下的 .txt 报告文件名")
@@ -906,6 +936,8 @@ def main():
     parser.add_argument("--warmup-steps", type=int, default=0)
     parser.add_argument("--eval-every-steps", type=int, default=0)
     args = parser.parse_args()
+    if not np.isfinite(args.time_decay_half_life) or args.time_decay_half_life < 0:
+        parser.error("--time-decay-half-life must be finite and nonnegative")
     try:
         args.seeds = tuple(int(seed) for seed in args.seeds.split(","))
     except ValueError:

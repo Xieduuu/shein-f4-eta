@@ -129,4 +129,20 @@ v0.2d 至 v0.3.1 的结论
 - 尾部加权损失改善了 `v0.5.2` NN 的高分位尾部精度。Global 融合加纯零超参 `v0.4.1-km` 将两折平均严格版 A 从 84.76 降至 81.80，两折准时罚分归零。Per-Quantile 融合配合 `km-cong-g30` 后，平均 A 降至 80.33。
 - `probe_features_v06.py` 的残差探测排除脱敏邮编 `shpp_post_no`。原始 `PC_` 前缀为常量，3 位数字前缀对两折中位数预测残差的解释度分别为 0.0055% 和 0.0260%。入选 5 列为仓内异常滞留特征 `pti_minus_p90`、`pti_diff`、`pti_ratio`，以及日历截单交互特征 `issue_weekday_6h`、`carrier_weekend_cutoff`。
 - `bias-r10-k35` 按各折截点前的超额积压设置单向偏慢的漂移均值。相较各自的 `km-cong-g30` 基线，`v0.5.2` 和仅升级 NN 的 `v0.6` 在 Fold 1 的 A 分别增加 0.032597 和 0.035371。Fold 2 的 `LSP_0007` 严重超时罚分分别由 9.526336 降至 5.919694、由 9.933254 降至 6.616431，两种融合的两折平均 A 均低于 80。
-- 将 46 列特征同步至 LightGBM（`lgb_q_v06`）后，三模型 Global 融合配合 `bias-r10-k35` 将两折平均严格版 A 降至 79.60（Fold 1 为 77.54，Fold 2 为 81.67）。成绩和诊断来源为 `outputs/v052_summary.txt`、`outputs/probe_features_v06.txt`、`outputs/v06_nn_summary.txt`、`outputs/v06_biased_drift_summary.txt` 和 `outputs/v06_lgb_summary.txt`。下一步可将 46 列特征同步至 CatBoost，或跑通 `test_202609` 全量推理。
+- 将 46 列特征同步至 LightGBM（`lgb_q_v06`）后，三模型 Global 融合配合 `bias-r10-k35` 将两折平均严格版 A 降至 79.60（Fold 1 为 77.54，Fold 2 为 81.67）。成绩和诊断来源为 `outputs/v052_summary.txt`、`outputs/probe_features_v06.txt`、`outputs/v06_nn_summary.txt`、`outputs/v06_biased_drift_summary.txt` 和 `outputs/v06_lgb_summary.txt`。
+
+## 2026-12-08 ~ 2026-12-09：收尾消融定型与正式测试集全量提交（v0.6 Final）
+
+### 1. 收尾三项消融（锁定 79.60 冠军阵容）
+- **46 列 CatBoost（`cb_q_v06`，`src/models/cb_quantile_v06.py`，日志 `outputs/v06_cb_summary.txt`）**：40G 机 32 核训练，8 档 Pinball 均值下降，但高分位 `q93/q97` 较 41 列 `cb_q_v04` 略松；三模型融合 `bias-r10-k35` 两折均值 `A = 79.89`（`ME = 72.96, pen_ontime = 0.00, pen_severe = 6.93`，较冠军 `+0.28`）。**结论**：保留 41 列 `cb_q_v04` 作为尾部压舱石。
+- **放宽 `OfferGrid` 报价网格上界（`src/calibration/upper_bound_ablation.py`，日志 `outputs/v06_upper_bound_summary.txt`）**：在冠军三模型融合上测试上界扩展系数 `ext ∈ {0.0, 0.5, 1.0, 1.5, 2.0}`，两折均值 `A` 依次为 `79.60 / 80.05 / 80.24 / 80.18 / 80.60`，所有正档均仅抬高 ME 而几乎不降罚分。**结论**：保留原上界 `max(q99, q97 + 48h)`。
+- **14 天时间衰减加权 NN（`nn_q_v061`，`src/models/nn_quantile_v05.py --time-decay-half-life`，日志 `outputs/v061_nn_summary.txt`）**：80G 机 GPU 卡 0 训练，纯零超参 `v0.4.1-km` 两折均值 `A` 降至历史新低 `81.29`（`ME = 70.95`），但在 `bias-r10-k35` 下因 Fold 2 自动将 NN 权重推高至 `0.65` 且存在 22 天跨期 gap，两折均值 `A = 80.20`（Fold 1 `77.58` / Fold 2 `82.82`）。**结论**：保留无衰减 `nn_q_v06`，并在正式提交融合阶段加入单模型权重保护。
+
+### 2. 正式测试集（`test_202609`，911,415 行）全量训练与提交审计
+- **流水线**：`src/submission/{__init__.py, train_full_trees.py, train_full_nn.py, build_submission_v06.py}`。严格复用冠军 8 档分位数（`q15, q35, q50, q75, q88, q93, q97, q99`）与 `bias-r10-k35` 单向防堵车校准。
+- **两阶段防泄露设计**：
+  - **阶段 A（校准基准）**：`08-01 ~ 09-11`（4,362,981 行）训练三模型，在最新 `09-12 ~ 09-20`（904,093 行，完整真实标签、0 删失）上确定融合权重与 8 家服务商 `(lam_g, mu_g)`。三模型自然收敛至 **`0.40 LGB + 0.40 CB + 0.20 NN`**（开/关 0.50 上限结果一致），8 档 Pinball 均值从单模型 `8.9929 / 9.0052 / 9.4030` 降至 **`8.8914`**（全档位最优）。
+  - **阶段 B（51 天全量推理）**：按官方允许使用全部 `08-01 ~ 09-20`（5,267,074 行，距测试首日 `09-21` 0 天间隔）在双机并行重训三模型（40G 机 32 核 LGB/CB + 80G 机卡 0 NN），套用阶段 A 校准参数与 `2026-09-21 00:00:00` 实时拥堵快照（`LSP_0007` 未揽收超额 `14.42%`、`LSP_0002` 在途超额 `11.57%`、`LSP_0008` 在途超额 `21.36%`）。
+- **交付与体检（日志 `outputs/submissions/submission_v06_audit.txt`）**：
+  - 输出 `outputs/submissions/submission_v06.csv`（911,415 行，UTF-8 无 BOM，`pkg_no,pred_hours`），主键逐行对齐、无 NaN/Inf/非正值、全部满足 `pred_hours >= pay_to_issue + 1.0`（最小下限裕量 `80.86h`）。
+  - 8 家服务商全部在搜索内部收敛（复算误差 `0.000e+00`），校准模拟 `A = 82.642167`（`ME = 82.642167, pen_ontime = 0.000000, pen_severe = 0.000000`）；占比 `50.31%` 的 `LSP_0006` 安全垫克制在 `+51.70h`，有积压预警的 `LSP_0002 / 0007 / 0008` 安全垫分别拉至 `+101.66h / +101.14h / +162.14h`。
